@@ -1,12 +1,12 @@
 name: Release merged PR
 
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
 
 permissions:
   contents: write
+  pull-requests: read
 
 concurrency:
   group: release-main
@@ -14,32 +14,42 @@ concurrency:
 
 jobs:
   release:
-    if: github.event.pull_request.merged == true
     runs-on: windows-latest
-    env:
-      PR_TITLE: ${{ github.event.pull_request.title }}
-      PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
-
     steps:
       - name: Check out the merged commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Determine release version
         id: version
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $signals = "$env:PR_TITLE $env:PR_LABELS"
-          $hasReleaseLabel = $env:PR_LABELS -match '(?i)"release"'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Only the merged PR associated with this exact push can request a release.
+          $pulls = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_SHA/pulls" --jq '
+              .[] | select(.merged_at and .base.ref == "main" and .base.repo.full_name == env.GITHUB_REPOSITORY
+                  and .merge_commit_sha == env.GITHUB_SHA) | {title, labels: [.labels[].name]}' | ConvertFrom-Json)
+          if ($pulls.Count -eq 0) {
+              'release=false' >> $env:GITHUB_OUTPUT
+              'This push did not merge a pull request into main.' >> $env:GITHUB_STEP_SUMMARY
+              exit 0
+          }
+          if ($pulls.Count -ne 1) { throw 'More than one PR matched this merge commit.' }
+          $pr = $pulls[0]
+          $signals = "$($pr.title) $($pr.labels -join ' ')"
+          $hasReleaseLabel = $pr.labels -contains 'release'
           $bump = if ($signals -match '(?i)\b(BREAKING|major)\b') {
               'major'
           } elseif ($signals -match '(?i)\b(feat|feature|minor|refactor)\b') {
               'minor'
           } elseif ($signals -match '(?i)\b(fix|chore)\b') {
               'patch'
-          } elseif ($hasReleaseLabel -or $env:PR_TITLE -match '(?i)^\s*release(?:[: ]|$)') {
+          } elseif ($hasReleaseLabel -or $pr.title -match '(?i)^\s*release(?:[: ]|$)') {
               'patch'
           } else {
               ''
@@ -69,6 +79,19 @@ jobs:
           }
 
           $tag = "v$major.$minor.$patch"
+          # Draft tags are absent from git tag. Avoid duplicates on retries
+          # and reserve the next free patch when a draft is still under test.
+          $drafts = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '
+              .[] | select(.draft and (.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$"))) | {tag_name, target_commitish}' | ConvertFrom-Json)
+          if ($drafts.target_commitish -contains $env:GITHUB_SHA -or (git tag --points-at HEAD --list 'v*')) {
+              'release=false' >> $env:GITHUB_OUTPUT
+              'This commit already has a version tag or release draft.' >> $env:GITHUB_STEP_SUMMARY
+              exit 0
+          }
+          while ($drafts.tag_name -contains $tag) {
+              $patch++
+              $tag = "v$major.$minor.$patch"
+          }
           "release=true" >> $env:GITHUB_OUTPUT
           "bump=$bump" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
@@ -177,7 +200,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
-          RELEASE_TARGET: ${{ github.event.pull_request.merge_commit_sha }}
+          RELEASE_TARGET: ${{ github.sha }}
         run: |
           gh release create $env:RELEASE_TAG '.\release\RobloxAccountManager.exe#RobloxAccountManager.exe' '.\release\SHA256SUMS.txt#SHA256SUMS.txt' --repo $env:GITHUB_REPOSITORY --target $env:RELEASE_TARGET --title "Roblox Account Manager $env:RELEASE_TAG" --generate-notes --fail-on-no-commits --draft
           "### Created gated draft $env:RELEASE_TAG" >> $env:GITHUB_STEP_SUMMARY
