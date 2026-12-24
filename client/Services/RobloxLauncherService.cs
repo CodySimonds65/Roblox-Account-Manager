@@ -80,7 +80,8 @@ public sealed class RobloxLauncherService
     }
 
     public async Task StartAsync(string launchUri, string preference, Action<string>? diagnostic = null,
-        CancellationToken cancellationToken = default, Func<string, Task>? prepareNativeClient = null)
+        CancellationToken cancellationToken = default, Func<string, Task>? prepareNativeClient = null,
+        Action? beforeStart = null)
     {
         var bloxstrap = string.Equals(preference, "Bloxstrap", StringComparison.OrdinalIgnoreCase);
         var scheme = new Uri(launchUri).Scheme;
@@ -109,7 +110,9 @@ public sealed class RobloxLauncherService
         if (executable is null)
         {
             diagnostic?.Invoke("Starting Roblox through the registered Windows protocol handler.");
-            Process.Start(new ProcessStartInfo { FileName = launchUri, UseShellExecute = true });
+            beforeStart?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            using var handler = Process.Start(new ProcessStartInfo { FileName = launchUri, UseShellExecute = true });
             return;
         }
 
@@ -121,8 +124,9 @@ public sealed class RobloxLauncherService
         }
 
         startInfo.ArgumentList.Add(launchUri);
+        beforeStart?.Invoke();
         cancellationToken.ThrowIfCancellationRequested();
-        Process.Start(startInfo);
+        using var started = Process.Start(startInfo);
     }
 
     internal static string GetLaunchChannel(string launchUri, string? registeredChannel = null)

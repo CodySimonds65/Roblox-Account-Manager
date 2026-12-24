@@ -50,6 +50,11 @@ public sealed class RunningAccountRegistry : IDisposable
         }
     }
 
+    internal bool IsProcessRegistered(int pid)
+    {
+        lock (_gate) return _records.Values.Any(record => record.ProcessId == pid);
+    }
+
     public void Register(AccountProfile account, Process process)
     {
         ArgumentNullException.ThrowIfNull(account);
@@ -63,6 +68,9 @@ public sealed class RunningAccountRegistry : IDisposable
             throw new InvalidOperationException("The process executable identity could not be verified.");
         lock (_gate)
         {
+            if (_records.Values.Any(record => record.ProcessId == process.Id &&
+                    record.ProcessStartTimeUtcTicks == startTicks && record.AccountId != account.Id))
+                throw new InvalidOperationException("This Roblox process already belongs to another account.");
             _stopping.Remove(account.Id);
             _records[account.Id] = new RunningAccountRecord(account.Id, account.Label, process.Id, startTicks, DateTime.UtcNow,
                 ExecutablePath: executablePath);
