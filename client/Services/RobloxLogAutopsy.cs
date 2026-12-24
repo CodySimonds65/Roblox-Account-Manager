@@ -55,7 +55,7 @@ public static partial class RobloxLogAutopsy
         var startText = candidate.StartUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
         var messages = new List<string>
         {
-            $"Roblox log: {fileName} (client {version}, started {startText})."
+            $"Roblox log: {fileName} (client {version}, started {startText}; matched by start time, not a verified PID match)."
         };
 
         foreach (var line in tail)
@@ -63,7 +63,7 @@ public static partial class RobloxLogAutopsy
             if (line.Contains("updateRequired TRUE", StringComparison.OrdinalIgnoreCase) ||
                 line.Contains("Update mode is chosen as FORCE", StringComparison.OrdinalIgnoreCase))
             {
-                messages.Add("Roblox flagged an update as REQUIRED and forced the client to close for its own updater; the launcher did not kill this client.");
+                messages.Add("The matched Roblox log reports a REQUIRED or forced update. Its updater may restart the client; if it does not return, let Roblox finish updating before retrying this account.");
                 break;
             }
         }
@@ -71,7 +71,7 @@ public static partial class RobloxLogAutopsy
         var channel = tail.Select(line => ChannelRegex().Match(line)).FirstOrDefault(match => match.Success);
         if (channel is not null)
         {
-            messages.Add($"Roblox channel: {channel.Groups["channel"].Value} (feature-test channels force-update frequently; opt out of the Roblox test program for stable clients).");
+            messages.Add($"Roblox channel: {channel.Groups["channel"].Value}.");
         }
 
         var disconnect = tail.FirstOrDefault(line => line.Contains("Sending disconnect with reason", StringComparison.Ordinal));
@@ -80,17 +80,22 @@ public static partial class RobloxLogAutopsy
             var reason = DisconnectReasonRegex().Match(disconnect).Groups["reason"].Value;
             if (reason.Length > 0)
             {
-                messages.Add($"The client left its game session with disconnect reason {reason} (client-initiated).");
+                messages.Add($"The matched log reports disconnect reason {reason} (client-initiated).");
             }
         }
 
         return messages;
     }
 
+    // Queued launches wait for each client to stay up through startup, so the
+    // next account's log is always further away than this.
+    internal static readonly TimeSpan MaximumLogCreationDelay = TimeSpan.FromSeconds(6);
+
     private static SessionLog? FindSessionLog(string logsDirectory, DateTime? processStartUtc, DateTime nowUtc)
     {
         SessionLog? best = null;
         var bestDelta = TimeSpan.MaxValue;
+        var ambiguous = false;
         foreach (var file in Directory.EnumerateFiles(logsDirectory, "*_last.log", SearchOption.TopDirectoryOnly))
         {
             var nameMatch = LogNameRegex().Match(Path.GetFileName(file));
@@ -105,6 +110,14 @@ public static partial class RobloxLogAutopsy
                 continue;
             }
 
+            // Roblox creates its log while initialising, often a few seconds
+            // after the process starts, and the filename truncates to whole
+            // seconds. A log named before the process started belongs to an
+            // earlier client.
+            if (processStartUtc is not null &&
+                (startUtc <= processStartUtc.Value - TimeSpan.FromSeconds(1) ||
+                 startUtc - processStartUtc.Value > MaximumLogCreationDelay))
+                continue;
             var delta = processStartUtc is not null
                 ? (startUtc - processStartUtc.Value).Duration()
                 : (nowUtc - startUtc).Duration();
@@ -112,12 +125,17 @@ public static partial class RobloxLogAutopsy
             {
                 bestDelta = delta;
                 best = new SessionLog(file, startUtc);
+                ambiguous = false;
             }
+            else if (delta == bestDelta)
+                ambiguous = true;
         }
 
-        // A one-minute ceiling keeps two accounts launched back-to-back from
-        // borrowing each other's session logs.
-        return bestDelta <= TimeSpan.FromMinutes(1) ? best : null;
+        // A missing startup log must not borrow an earlier account's update
+        // reason: queued launches can be much less than a minute apart, so only
+        // logs created after this process started qualify. Equal matches are
+        // ambiguous.
+        return processStartUtc is not null && !ambiguous ? best : null;
     }
 
     private static IReadOnlyList<string> ReadTailWithRetry(string path, int maxLines)
