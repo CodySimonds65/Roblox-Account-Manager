@@ -219,6 +219,11 @@ try
             .SequenceEqual(repairedAccounts.Select(account => account.Id)),
         "Repaired profile IDs were not persisted for the next launch.");
 
+    await File.WriteAllTextAsync(paths.Accounts, """[{"Label":"Legacy profile"}]""");
+    var legacyProfile = (await accounts.LoadAsync()).Single();
+    Require(Guid.TryParse(legacyProfile.Id, out _) && (await accounts.LoadAsync()).Single().Id == legacyProfile.Id,
+        "A profile without an ID received a new identity on every launch.");
+
     var exportPath = Path.Combine(storeRoot, "profile-export.json");
     var transferSettings = new LauncherSettings
     {

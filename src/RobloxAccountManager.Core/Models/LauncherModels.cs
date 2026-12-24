@@ -1,9 +1,14 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace RobloxAccountManager.Core.Models;
 
-public sealed class AccountProfile
+public sealed class AccountProfile : IJsonOnDeserializing
 {
+    // New profiles get a fresh ID. Missing IDs in stored profiles must reach
+    // AccountStore's repair pass so the generated replacement is persisted.
+    void IJsonOnDeserializing.OnDeserializing() => Id = string.Empty;
+
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Label { get; set; } = "Roblox account";
     public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
