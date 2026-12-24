@@ -75,7 +75,7 @@ public sealed class WindowsRobloxProcessLocator : IRobloxProcessLocator
             {
                 try
                 {
-                    var executable = process.MainModule?.FileName;
+                    var executable = WindowsProcessImage.GetPath(process);
                     if (!string.IsNullOrWhiteSpace(executable))
                         identities.Add(new RobloxProcessIdentity(process.Id, process.StartTime.ToUniversalTime(), Path.GetFullPath(executable), null, RobloxPlatform.Windows));
                 }
