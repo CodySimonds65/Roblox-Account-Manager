@@ -1733,19 +1733,38 @@ public sealed class MainWindow : Window
             var nextIds = eligible.Select(window => window.AccountId!).ToHashSet(StringComparer.Ordinal);
             foreach (var removed in _clientTabs.Select(tab => tab.AccountId).Where(id => !nextIds.Contains(id)).ToArray())
             {
-                await _clientOverlay.RestoreAsync(removed, cancellationToken);
+                var restore = await _clientOverlay.RestoreAsync(removed, cancellationToken);
                 EnsureClientOverlayActive(generation, cancellationToken);
+                if (restore.Succeeded) continue;
+
+                // Keep the tab so the next refresh retries the failed restore.
+                ApplyClientDiagnostics(restore.Clients);
+                SetClientOverlayRecoveryAvailable(true);
+                SetClientOverlayStatus(
+                    ClientOverlayFailureText.Describe(restore.DiagnosticCode),
+                    failure: true,
+                    activityKey: $"overlay-remove:{restore.DiagnosticCode}:{restore.ProcessId}",
+                    activityDetail: $"code={restore.DiagnosticCode}; phase=restore; pid={restore.ProcessId}; records={DescribeClientDiagnostics(restore.Clients)}");
+                return;
             }
 
             _suppressClientSelection = true;
             try
             {
-                _clientTabs.Clear();
-                foreach (var window in eligible)
+                // Preserve the actual tab controls across passive refreshes so a
+                // timer tick cannot remove the target of a click in progress.
+                for (var index = 0; index < eligible.Count; index++)
                 {
+                    var window = eligible[index];
                     var account = accountsById[window.AccountId!];
-                    _clientTabs.Add(new ClientTabItem(account.Id, account.Label, window, "Waiting for Accessibility…", false));
+                    if (index < _clientTabs.Count && _clientTabs[index].Window == window
+                        && _clientTabs[index].Label == account.Label) continue;
+                    var tab = new ClientTabItem(account.Id, account.Label, window, "Waiting for Accessibility…", false);
+                    if (index == _clientTabs.Count) _clientTabs.Add(tab);
+                    else _clientTabs[index] = tab;
                 }
+                while (_clientTabs.Count > eligible.Count)
+                    _clientTabs.RemoveAt(_clientTabs.Count - 1);
                 if (_selectedClientAccountId is null || !nextIds.Contains(_selectedClientAccountId))
                     _selectedClientAccountId = _clientTabs.FirstOrDefault()?.AccountId;
                 if (_clientTabsControl is not null)
@@ -1789,13 +1808,15 @@ public sealed class MainWindow : Window
             }
 
             EnsureClientOverlayActive(generation, cancellationToken);
+            var selectedAccountId = _selectedClientAccountId;
             var result = await _clientOverlay.ShowOnlyAsync(
                 eligible,
-                _selectedClientAccountId,
+                selectedAccountId,
                 viewport,
                 explicitUserSelection,
                 canRaise: () => !cancellationToken.IsCancellationRequested
                     && _launcherIsActive
+                    && _selectedClientAccountId == selectedAccountId
                     && Interlocked.Read(ref _clientOverlayGeneration) == generation,
                 cancellationToken: cancellationToken);
             EnsureClientOverlayActive(generation, cancellationToken);
@@ -1813,6 +1834,7 @@ public sealed class MainWindow : Window
                 : $"windows={failedDiagnostic.EligibleWindowCount}/{failedDiagnostic.TotalWindowCount}";
             var restoreDiagnostic = result.Clients.LastOrDefault(client =>
                 string.Equals(client.Phase, "restore", StringComparison.Ordinal));
+            SetClientOverlayRecoveryAvailable(restoreDiagnostic is not null);
             var phase = DescribeOverlayPhase(result.DiagnosticCode);
             var retryable = ClientOverlayFailureText.IsRetryable(result);
             var clientDetails = DescribeClientDiagnostics(result.Clients);
@@ -1929,11 +1951,9 @@ public sealed class MainWindow : Window
             {
                 var tab = _clientTabs[index];
                 if (!byAccount.TryGetValue(tab.AccountId, out var diagnostic)) continue;
-                _clientTabs[index] = tab with
-                {
-                    Status = DescribeClientDiagnostic(diagnostic),
-                    IsReady = diagnostic.IsReady
-                };
+                var status = DescribeClientDiagnostic(diagnostic);
+                if (tab.Status != status || tab.IsReady != diagnostic.IsReady)
+                    _clientTabs[index] = tab with { Status = status, IsReady = diagnostic.IsReady };
             }
             if (_clientTabsControl is not null)
                 _clientTabsControl.SelectedItem = _clientTabs.FirstOrDefault(tab => tab.AccountId == _selectedClientAccountId);

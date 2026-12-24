@@ -111,7 +111,7 @@ public sealed class MacAccessibilityApi : IMacAccessibilityApi
 
         var probe = WithApplication(process.Pid, application =>
         {
-            var enumeration = EnumerateWindows(application);
+            var enumeration = EnumerateWindows(application, process.Pid);
             try
             {
                 var selected = SelectWindow(enumeration.Candidates);
@@ -397,7 +397,7 @@ public sealed class MacAccessibilityApi : IMacAccessibilityApi
         return ordered[0];
     }
 
-    private static WindowEnumeration EnumerateWindows(nint application)
+    private static WindowEnumeration EnumerateWindows(nint application, int expectedPid)
     {
         var array = CopyAttribute(application, "AXWindows");
         if (array == nint.Zero) return new WindowEnumeration(0, [], false);
@@ -411,7 +411,7 @@ public sealed class MacAccessibilityApi : IMacAccessibilityApi
                 var window = NativeMethods.CFArrayGetValueAtIndex(array, index);
                 if (!TryReadWindowCandidate(
                         window,
-                        expectedPid: null,
+                        expectedPid,
                         fallback: null,
                         out var candidate,
                         out var transient))
@@ -429,7 +429,7 @@ public sealed class MacAccessibilityApi : IMacAccessibilityApi
 
     private static bool TryReadWindowCandidate(
         nint window,
-        int? expectedPid,
+        int expectedPid,
         MacAccessibleWindow? fallback,
         out WindowCandidate candidate,
         out bool transient)
@@ -438,7 +438,7 @@ public sealed class MacAccessibilityApi : IMacAccessibilityApi
         transient = false;
         if (window == nint.Zero
             || NativeMethods.AXUIElementGetPid(window, out var actualPid) != 0
-            || expectedPid is int pid && actualPid != pid) return false;
+            || actualPid != expectedPid) return false;
         var role = CopyStringAttribute(window, "AXRole");
         var subrole = CopyStringAttribute(window, "AXSubrole");
         if (!string.Equals(role, "AXWindow", StringComparison.Ordinal)
@@ -450,11 +450,10 @@ public sealed class MacAccessibilityApi : IMacAccessibilityApi
             transient = true;
             return false;
         }
-        if (!TryReadFrame(window, out var frame) || !frame.IsValid)
+        _ = TryReadFrame(window, out var measured);
+        var frame = ResolveFrame(measured, minimized, fallback?.Frame);
+        if (!frame.IsValid)
         {
-            // AX attributes can be temporarily unavailable while Roblox is
-            // replacing or settling a native window. Do not publish a stale
-            // retained frame as a fresh readback; the manager will retry.
             transient = true;
             return false;
         }
@@ -469,6 +468,12 @@ public sealed class MacAccessibilityApi : IMacAccessibilityApi
             CopyBooleanAttribute(window, "AXMain"));
         return true;
     }
+
+    // Dock-minimized windows can omit AXPosition and AXSize. Only the
+    // retained element has a known frame. Visible frame writes always need
+    // fresh coordinates for verification.
+    internal static MacWindowFrame ResolveFrame(MacWindowFrame measured, bool minimized, MacWindowFrame? retained) =>
+        !measured.IsValid && minimized && retained is { IsValid: true } previous ? previous : measured;
 
     private static bool TryReadFrame(nint window, out MacWindowFrame frame)
     {

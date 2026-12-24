@@ -84,6 +84,7 @@ public sealed class MacClientOverlayManager
         if (string.IsNullOrWhiteSpace(selectedAccountId) || !viewport.IsValid)
             return MacOverlayOperationResult.Failure("invalid-overlay-request");
 
+        var unclaimed = new List<(Contracts.RobloxProcessIdentity Process, string Identifier)>();
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -115,10 +116,10 @@ public sealed class MacClientOverlayManager
                     diagnostics.Add(Diagnostic(window, probe.DiagnosticCode, ready: false, probe));
                     continue;
                 }
+                if (!IsTracked(window.Process, accessible.Identifier))
+                    unclaimed.Add((window.Process, accessible.Identifier));
                 if (accessible.IsFullScreen)
                 {
-                    if (!IsTracked(window.Process, accessible.Identifier))
-                        _accessibility.ForgetWindow(window.Process, accessible.Identifier);
                     diagnostics.Add(Diagnostic(window, "fullscreen-window-not-supported", ready: false, probe));
                     continue;
                 }
@@ -127,11 +128,6 @@ public sealed class MacClientOverlayManager
                     && (!tracked.Process.Matches(window.Process)
                         || !string.Equals(tracked.WindowIdentifier, accessible.Identifier, StringComparison.Ordinal)))
                 {
-                    if (tracked.Process.Matches(window.Process)
-                        && !IsTracked(window.Process, accessible.Identifier))
-                    {
-                        _accessibility.ForgetWindow(window.Process, accessible.Identifier);
-                    }
                     diagnostics.Add(Diagnostic(window, "accessible-window-changed", ready: false, probe));
                     continue;
                 }
@@ -172,6 +168,8 @@ public sealed class MacClientOverlayManager
                         candidate.Accessible.IsMinimized);
                 }
             }
+
+            unclaimed.Clear();
 
             foreach (var candidate in candidates.Where(candidate =>
                          !string.Equals(candidate.Window.AccountId, selectedAccountId, StringComparison.Ordinal)))
@@ -253,7 +251,17 @@ public sealed class MacClientOverlayManager
             catch { /* Preserve the original failure after best-effort restoration. */ }
             throw;
         }
-        finally { _gate.Release(); }
+        finally
+        {
+            try
+            {
+                // AX probes retain their element even when a different client
+                // prevents the group from passing preflight.
+                foreach (var window in unclaimed)
+                    _accessibility.ForgetWindow(window.Process, window.Identifier);
+            }
+            finally { _gate.Release(); }
+        }
     }
 
     public async ValueTask<MacOverlayOperationResult> HideAllAsync(CancellationToken cancellationToken = default)
@@ -395,6 +403,21 @@ public sealed class MacClientOverlayManager
                 failures);
     }
 
+    private MacAccessibilityWindowProbe ProbeTrackedWindow(Contracts.RobloxProcessIdentity process, string identifier)
+    {
+        var probe = _accessibility.ProbeMainWindow(process);
+        if (probe.Window is not { } window) return probe;
+        if (!string.Equals(window.Identifier, identifier, StringComparison.Ordinal))
+        {
+            if (!IsTracked(process, window.Identifier))
+                _accessibility.ForgetWindow(process, window.Identifier);
+            return MacAccessibilityWindowProbe.Failure("accessible-window-changed");
+        }
+        return window.IsFullScreen
+            ? MacAccessibilityWindowProbe.Failure("fullscreen-window-not-supported")
+            : probe;
+    }
+
     private async Task<OverlayStateResult> RestoreTrackedAsync(
         TrackedWindow tracked,
         CancellationToken cancellationToken)
@@ -404,7 +427,7 @@ public sealed class MacClientOverlayManager
             return OverlayStateResult.Success("process-exited");
         if (identityState != ProcessIdentityState.Current)
             return OverlayStateResult.Failure("stale-process-identity");
-        var currentProbe = _accessibility.ProbeMainWindow(tracked.Process);
+        var currentProbe = ProbeTrackedWindow(tracked.Process, tracked.WindowIdentifier);
         var current = currentProbe.Window;
         if (current is null)
         {
@@ -421,14 +444,12 @@ public sealed class MacClientOverlayManager
                 cancellationToken).ConfigureAwait(false);
             if (!madeVisible.Succeeded) return madeVisible;
 
-            current = _accessibility.ProbeMainWindow(tracked.Process).Window;
+            currentProbe = ProbeTrackedWindow(tracked.Process, tracked.WindowIdentifier);
+            current = currentProbe.Window;
             if (current is null)
-                return OverlayStateResult.Failure("accessibility-window-readback-unavailable", true);
+                return OverlayStateResult.Failure(currentProbe.DiagnosticCode, IsRetryableProbeCode(currentProbe.DiagnosticCode));
         }
-        if (!string.Equals(current.Identifier, tracked.WindowIdentifier, StringComparison.Ordinal))
-            return OverlayStateResult.Failure("accessible-window-changed");
-        var frameRestored = FramesMatch(current.Frame, tracked.OriginalFrame);
-        if (!frameRestored)
+        if (!FramesMatch(current.Frame, tracked.OriginalFrame))
         {
             // Position and size are only guaranteed for a visible AX object.
             // Avoid this unminimize/write cycle entirely when the frame never
@@ -445,14 +466,13 @@ public sealed class MacClientOverlayManager
                 tracked.OriginalFrame,
                 cancellationToken).ConfigureAwait(false);
             if (!frameResult.Succeeded) return frameResult;
-            frameRestored = true;
         }
         var minimizedRestored = await TrySetMinimizedVerifiedAsync(
             tracked.Process,
             tracked.WindowIdentifier,
             tracked.OriginallyMinimized,
             cancellationToken).ConfigureAwait(false);
-        return frameRestored && minimizedRestored.Succeeded
+        return minimizedRestored.Succeeded
             ? OverlayStateResult.Success("restore-overlay-ready")
             : minimizedRestored;
     }
@@ -465,13 +485,12 @@ public sealed class MacClientOverlayManager
     {
         if (!IsCurrentManagedIdentity(process))
             return OverlayStateResult.Failure("accessibility-frame-stale-process-identity");
-        var beforeProbe = _accessibility.ProbeMainWindow(process);
+        var beforeProbe = ProbeTrackedWindow(process, windowIdentifier);
         var before = beforeProbe.Window;
         if (before is null && !IsRetryableProbeCode(beforeProbe.DiagnosticCode))
             return OverlayStateResult.Failure(beforeProbe.DiagnosticCode);
-        if (before is not null
-            && !string.Equals(before.Identifier, windowIdentifier, StringComparison.Ordinal))
-            return OverlayStateResult.Failure("accessibility-frame-window-changed");
+        if (before is { IsMinimized: true })
+            return OverlayStateResult.Failure("accessibility-window-not-settled", true);
         if (before is not null && FramesMatch(before.Frame, frame))
         {
             return OverlayStateResult.Success("accessibility-frame-already-ready");
@@ -484,7 +503,7 @@ public sealed class MacClientOverlayManager
         return await WaitForWindowStateAsync(
             process,
             windowIdentifier,
-            window => FramesMatch(window.Frame, frame),
+            window => !window.IsMinimized && FramesMatch(window.Frame, frame),
             "accessibility-frame-ready",
             "accessibility-frame-readback-mismatch",
             "accessibility-frame-readback-unavailable",
@@ -499,13 +518,10 @@ public sealed class MacClientOverlayManager
     {
         if (!IsCurrentManagedIdentity(process))
             return OverlayStateResult.Failure("accessibility-minimized-stale-process-identity");
-        var beforeProbe = _accessibility.ProbeMainWindow(process);
+        var beforeProbe = ProbeTrackedWindow(process, windowIdentifier);
         var before = beforeProbe.Window;
         if (before is null && !IsRetryableProbeCode(beforeProbe.DiagnosticCode))
             return OverlayStateResult.Failure(beforeProbe.DiagnosticCode);
-        if (before is not null
-            && !string.Equals(before.Identifier, windowIdentifier, StringComparison.Ordinal))
-            return OverlayStateResult.Failure("accessibility-minimized-window-changed");
         if (before is not null
             && before.IsMinimized == minimized)
         {
@@ -543,11 +559,9 @@ public sealed class MacClientOverlayManager
             cancellationToken.ThrowIfCancellationRequested();
             if (!IsCurrentManagedIdentity(process))
                 return OverlayStateResult.Failure("stale-process-identity");
-            var probe = _accessibility.ProbeMainWindow(process);
+            var probe = ProbeTrackedWindow(process, windowIdentifier);
             if (probe.Window is not null)
             {
-                if (!string.Equals(probe.Window.Identifier, windowIdentifier, StringComparison.Ordinal))
-                    return OverlayStateResult.Failure("accessible-window-changed");
                 if (predicate(probe.Window))
                     return OverlayStateResult.Success(readyCode);
                 lastCode = mismatchCode;

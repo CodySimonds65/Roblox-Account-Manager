@@ -933,6 +933,13 @@ Check(convertedOverlayFrame == new MacWindowFrame(960, 540, 800, 600)
       && convertedOverlayFrame.IsValid,
     "Avalonia screen pixels were not converted to the expected macOS point frame.");
 
+var retainedFrame = new MacWindowFrame(100, 110, 1024, 768);
+Check(MacAccessibilityApi.ResolveFrame(default, true, retainedFrame) == retainedFrame
+      && !MacAccessibilityApi.ResolveFrame(default, false, retainedFrame).IsValid
+      && !MacAccessibilityApi.ResolveFrame(default, true, null).IsValid
+      && MacAccessibilityApi.ResolveFrame(convertedOverlayFrame, true, retainedFrame) == convertedOverlayFrame,
+    "Only a retained minimized AX window may substitute its last verified frame for a missing frame.");
+
 var settlingFixture = CreateOverlayFixture();
 var settlingHiddenPid = settlingFixture.Windows[1].Process.Pid;
 settlingFixture.Accessibility.DelayedMinimizedReadbacks = 2;
@@ -1209,6 +1216,26 @@ Check(!fullscreenResult.Succeeded
       && fullscreenFixture.Accessibility.RaiseCalls == 0,
     "A fullscreen opted-in client allowed another Roblox window to mutate before preflight completed.");
 
+var trackedFullscreen = CreateOverlayFixture();
+var trackedFullscreenManager = new MacClientOverlayManager(trackedFullscreen.Locator, trackedFullscreen.Accessibility);
+var trackedPid = trackedFullscreen.Windows[0].Process.Pid;
+var originalFullscreenWindow = trackedFullscreen.Accessibility.Windows[trackedPid];
+var fullscreenLayout = await trackedFullscreenManager.ShowOnlyAsync(
+    [trackedFullscreen.Windows[0]], "account-a", new MacWindowFrame(10, 20, 800, 600), false);
+var operationCount = trackedFullscreen.Accessibility.Operations.Count;
+trackedFullscreen.Accessibility.Windows[trackedPid] =
+    trackedFullscreen.Accessibility.Windows[trackedPid] with { IsFullScreen = true };
+var blockedRestore = await trackedFullscreenManager.RestoreAllAsync();
+Check(fullscreenLayout.Succeeded && !blockedRestore.Succeeded
+      && blockedRestore.Clients.Single().DiagnosticCode == "fullscreen-window-not-supported"
+      && trackedFullscreen.Accessibility.Operations.Count == operationCount,
+    "Restoration attempted to modify a tracked window after it entered fullscreen.");
+trackedFullscreen.Accessibility.Windows[trackedPid] =
+    trackedFullscreen.Accessibility.Windows[trackedPid] with { IsFullScreen = false };
+Check((await trackedFullscreenManager.RestoreAllAsync()).Succeeded
+      && trackedFullscreen.Accessibility.Windows[trackedPid] == originalFullscreenWindow,
+    "Fullscreen recovery discarded the original window state.");
+
 var partialReadinessFixture = CreateOverlayFixture();
 partialReadinessFixture.Accessibility.UnavailableProcessIds.Add(
     partialReadinessFixture.Windows[1].Process.Pid);
@@ -1230,6 +1257,9 @@ Check(!partialReadinessResult.Succeeded
       && partialReadinessFixture.Accessibility.RaiseCalls == 0
       && partialReadinessFixture.Accessibility.Windows.Values.All(window => !window.IsMinimized),
     "An unresolved opted-in client mutated or minimized another Roblox window during preflight.");
+Check(partialReadinessFixture.Accessibility.ForgottenWindowIdentifiers
+          .Contains(partialReadinessFixture.Windows[0].WindowIdentifier!),
+    "Incomplete preflight leaked a retained AX window that never became tracked.");
 partialReadinessFixture.Accessibility.UnavailableProcessIds.Clear();
 var recoveredReadinessResult = await partialReadinessManager.ShowOnlyAsync(
     partialReadinessFixture.Windows,
