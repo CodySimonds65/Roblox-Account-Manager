@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using RobloxAccountManager.Platform.Windows;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -1604,7 +1605,7 @@ public partial class MainWindow : Window
                 identity = default;
                 return false;
             }
-            var executablePath = process.MainModule?.FileName;
+            var executablePath = WindowsProcessImage.GetPath(process);
             if (string.IsNullOrWhiteSpace(executablePath) ||
                 !string.Equals(Path.GetFileName(executablePath), "RobloxPlayerBeta.exe", StringComparison.OrdinalIgnoreCase))
             {

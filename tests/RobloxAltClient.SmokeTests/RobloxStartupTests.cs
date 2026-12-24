@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using RobloxAccountManager.Platform.Windows;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using RobloxAccountManager.PluginSdk;
 using RobloxAltClient.Services;
@@ -7,6 +9,17 @@ namespace RobloxAltClient.SmokeTests;
 [TestClass]
 public sealed class RobloxStartupTests
 {
+    [TestMethod]
+    public void ProcessImageMustMatchTheExpectedCreationTime()
+    {
+        using var current = Process.GetCurrentProcess();
+        var started = current.StartTime.ToUniversalTime().Ticks;
+        Assert.AreEqual(Environment.ProcessPath, WindowsProcessImage.GetPath(current), ignoreCase: true);
+        Assert.AreEqual(Environment.ProcessPath, WindowsProcessImage.GetPath(current.Handle, started), ignoreCase: true);
+        Assert.IsNull(WindowsProcessImage.GetPath(current.Handle, started + 1));
+        Assert.IsNull(WindowsProcessImage.GetPath(nint.Zero, started));
+    }
+
     [TestMethod]
     public void UpdateHandoffDoesNotAcceptTheTemporaryClient()
     {

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using RobloxAccountManager.Platform.Windows;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
@@ -7,7 +8,6 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
-using System.Text;
 using System.Text.RegularExpressions;
 
 namespace RobloxAltClient.Services;
@@ -152,7 +152,7 @@ public sealed partial class SingletonService
                 if (process.HasExited)
                     continue;
 
-                var executablePath = process.MainModule?.FileName;
+                var executablePath = WindowsProcessImage.GetPath(process);
                 if (string.IsNullOrWhiteSpace(executablePath) ||
                     !string.Equals(Path.GetFileName(executablePath), "RobloxPlayerBeta.exe", StringComparison.OrdinalIgnoreCase))
                 {
@@ -320,31 +320,12 @@ public sealed partial class SingletonService
         IntPtr processHandle,
         SingletonProcessIdentity expected)
     {
-        if (!GetProcessTimes(processHandle, out var creationTime, out _, out _, out _))
-            throw new SingletonProcessGoneException(expected.Pid);
-
-        var creationFileTime = ((long)creationTime.HighDateTime << 32) | creationTime.LowDateTime;
-        var creationTicks = DateTime.FromFileTimeUtc(creationFileTime).Ticks;
-        if (creationTicks != expected.StartTimeUtcTicks ||
-            !QueryProcessImagePath(processHandle, out var imagePath) ||
+        var imagePath = WindowsProcessImage.GetPath(processHandle, expected.StartTimeUtcTicks);
+        if (string.IsNullOrWhiteSpace(imagePath) ||
             !string.Equals(CanonicalizeExecutablePath(imagePath), expected.ExecutablePath, StringComparison.OrdinalIgnoreCase))
         {
             throw new SingletonProcessGoneException(expected.Pid);
         }
-    }
-
-    private static bool QueryProcessImagePath(IntPtr processHandle, out string imagePath)
-    {
-        var buffer = new StringBuilder(32768);
-        var length = buffer.Capacity;
-        if (!QueryFullProcessImageName(processHandle, 0, buffer, ref length))
-        {
-            imagePath = string.Empty;
-            return false;
-        }
-
-        imagePath = buffer.ToString();
-        return imagePath.Length > 0;
     }
 
     private static bool TryQueryObjectString(IntPtr handle, int informationClass, out string value)
@@ -388,7 +369,7 @@ public sealed partial class SingletonService
             if (process.HasExited)
                 throw new SingletonProcessGoneException(expected.Pid);
 
-            var executablePath = process.MainModule?.FileName;
+            var executablePath = WindowsProcessImage.GetPath(process);
             if (string.IsNullOrWhiteSpace(executablePath) ||
                 process.StartTime.ToUniversalTime().Ticks != expected.StartTimeUtcTicks ||
                 !string.Equals(CanonicalizeExecutablePath(executablePath), expected.ExecutablePath, StringComparison.OrdinalIgnoreCase))
@@ -823,13 +804,6 @@ public sealed partial class SingletonService
         new("00AAC56B-CD44-11D0-8CC2-00C04FC295EE");
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct NativeFileTime
-    {
-        public uint LowDateTime;
-        public uint HighDateTime;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     private struct NativeUnicodeString
     {
         public ushort Length;
@@ -896,21 +870,6 @@ public sealed partial class SingletonService
         uint desiredAccess,
         bool inheritHandle,
         uint options);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetProcessTimes(
-        IntPtr processHandle,
-        out NativeFileTime creationTime,
-        out NativeFileTime exitTime,
-        out NativeFileTime kernelTime,
-        out NativeFileTime userTime);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool QueryFullProcessImageName(
-        IntPtr processHandle,
-        int flags,
-        StringBuilder imageFileName,
-        ref int size);
 
     [DllImport("ntdll.dll")]
     private static extern int NtQueryObject(

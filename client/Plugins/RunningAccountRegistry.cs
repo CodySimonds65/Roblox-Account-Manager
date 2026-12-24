@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using RobloxAccountManager.Platform.Windows;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -639,7 +640,7 @@ public sealed class RunningAccountRegistry : IDisposable
 
     private static string? TryGetExecutablePath(Process process)
     {
-        try { return process.MainModule?.FileName; }
+        try { return WindowsProcessImage.GetPath(process); }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or UnauthorizedAccessException)
         {
             return null;
