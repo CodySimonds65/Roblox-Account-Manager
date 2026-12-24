@@ -1,28 +1,40 @@
 name: PR candidate cleanup
 
 on:
-  pull_request_target:
+  push:
+    branches: [main]
+  pull_request:
     branches: [main]
     types: [closed]
 
 permissions:
   contents: write
+  pull-requests: read
 
 jobs:
   cleanup:
+    # A main push also catches closed fork PRs, whose own tokens are read-only.
+    if: >-
+      github.event_name == 'push' ||
+      (!github.event.pull_request.merged && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
-      - name: Delete test-only drafts for the closed PR
+      - name: Delete test-only drafts for closed PRs
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: pwsh
         run: |
-          set -euo pipefail
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp | jq -c 'add' > releases.json
-          jq -r --arg prefix "pr-${PR_NUMBER}-" \
-            '.[] | select(.draft == true and .prerelease == true and (.tag_name | startswith($prefix))) | [.id, .tag_name] | @tsv' \
-            releases.json | while IFS=$'\t' read -r release_id release_tag; do
-              [[ "$release_id" =~ ^[0-9]+$ ]] || exit 1
-              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id"
-              echo "Removed closed-PR candidate draft $release_tag."
-            done
+          $PSNativeCommandUseErrorActionPreference = $true
+          $drafts = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '
+              .[] | select(.draft and .prerelease) | {id, tag_name, target_commitish}' | ConvertFrom-Json
+          foreach ($draft in $drafts) {
+              if ($draft.tag_name -cnotmatch '^pr-([0-9]+)-([0-9a-f]{12})$') { continue }
+              $number = $Matches[1]
+              if ($env:PR_NUMBER -and $env:PR_NUMBER -ne $number) { continue }
+              if (!$draft.target_commitish.StartsWith($Matches[2])) { continue }
+              $pr = gh api "repos/$env:GITHUB_REPOSITORY/pulls/$number" | ConvertFrom-Json
+              if ($pr.state -ne 'closed' -or $pr.base.ref -ne 'main') { continue }
+              gh api --method DELETE "repos/$env:GITHUB_REPOSITORY/releases/$($draft.id)"
+              Write-Host "Removed closed-PR candidate draft $($draft.tag_name)."
+          }
