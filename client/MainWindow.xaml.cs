@@ -935,7 +935,7 @@ public partial class MainWindow : Window
         {
             if (previousProcesses.Identities.Count < previousProcesses.ProcessIds.Count)
             {
-                Log("One or more existing Roblox processes could not be fully identified; they will be used for singleton cleanup but never assigned to this launch.");
+                Log("One or more existing Roblox processes could not be fully identified. RAM will skip them until Windows confirms their identity.");
             }
             item.Detail = "Releasing singleton";
             var result = await ReleaseSingletonAsync(
@@ -983,9 +983,18 @@ public partial class MainWindow : Window
             return (false, "No launch request");
         }
 
-        item.Detail = "Waiting for process";
+        // Cancellation, timeout or the final client can leave a player starting
+        // up. Only a completed sweep clears the next launch's quiet period.
+        _singletonSettleRequired = true;
+        item.Detail = "Finding player";
+        await using var sweep = settleSingletonAfterStart
+            ? new RobloxStartupSweep<ObservedRobloxProcess>(
+                token => ReleaseSingletonAsync($"{item.Label} startup", token, TimeSpan.FromSeconds(8)),
+                cancellationToken)
+            : null;
         using var newRobloxProcess = await WaitForAdditionalRobloxProcessAsync(
-            previousProcesses, processTimeout, cancellationToken, Log,
+            previousProcesses, processTimeout, cancellationToken, sweep,
+            detail => item.Detail = detail, Log,
             startupUnavailable: identity =>
             {
                 Log($"Startup candidate for {item.Label} (PID {identity.Pid}) became unavailable; collecting Roblox's exit diagnostics.");
@@ -1007,6 +1016,7 @@ public partial class MainWindow : Window
 
         if (engineSettingsTransaction.IsActive)
         {
+            item.Detail = "Engine settings";
             await _robloxClientSettingsService.WaitForClientSettingsLoadAsync(
                 engineSettingsStartedUtc,
                 TimeSpan.FromSeconds(6),
@@ -1015,6 +1025,7 @@ public partial class MainWindow : Window
         }
         else if (menuSettingsTransaction.IsActive)
         {
+            item.Detail = "Game settings";
             // The process can exist before it has consumed UserGameSettings.
             // Wait for its window/readiness signal, with a bounded warm-up
             // fallback for clients that do not expose a window immediately.
@@ -1033,40 +1044,32 @@ public partial class MainWindow : Window
 
         // Persist the PID and process start time before the local process wrapper is
         // disposed. The registry reattaches safely after restart and rejects PID reuse.
-        ((App)Application.Current).PluginRuntime.Accounts.Register(item.Account, newRobloxProcess);
-
-        // Roblox can recreate its named event/mutex after the first unlock pass
-        // while the client transitions from startup to a stable game. Sweep once
-        // more after identity verification and registration so the next queue
-        // item never inherits a reappeared singleton. This is deliberately a
-        // handle-only operation; it never terminates or signals a Roblox process.
-        if (settleSingletonAfterStart)
+        try
         {
-            var postRegistrationRelease = await ReleaseSingletonAsync(
-                $"{item.Label} post-start",
-                cancellationToken,
-                settleWindow: TimeSpan.FromSeconds(8));
-            foreach (var message in postRegistrationRelease.Messages)
+            ((App)Application.Current).PluginRuntime.Accounts.Register(item.Account, newRobloxProcess);
+        }
+        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            Log($"Could not register the new Roblox process for {item.Label}: {error.Message}");
+            return (false, "Registration failed");
+        }
+
+        // A player can recreate its singleton during startup. Require the full
+        // quiet interval and revalidate the registered client before advancing.
+        if (sweep is not null)
+        {
+            item.Detail = "Preparing next";
+            var release = await sweep.FinishAsync();
+            foreach (var message in release.Messages)
             {
                 Log(message);
             }
 
-            if (!postRegistrationRelease.Success)
+            if (!release.Success)
             {
                 Log($"A singleton handle could not be cleared after {item.Label} started; the remaining queue is blocked until a clean settling window is observed.");
-                _singletonSettleRequired = true;
             }
-            else
-            {
-                _singletonSettleRequired = false;
-            }
-        }
-        else
-        {
-            // Even the final queue item may still recreate its singleton a
-            // moment later. Carry this requirement into the next queue so a
-            // future account gets a full quiet-window sweep before launch.
-            _singletonSettleRequired = true;
+            _singletonSettleRequired = !release.Success;
         }
 
         if (!TryObserveRobloxProcess(newRobloxProcess, out var settledIdentity) || settledIdentity != launchedIdentity)
@@ -1514,6 +1517,8 @@ public partial class MainWindow : Window
         RobloxProcessSnapshot previousProcesses,
         TimeSpan timeout,
         CancellationToken cancellationToken,
+        RobloxStartupSweep<ObservedRobloxProcess>? sweep,
+        Action<string> reportStatus,
         Action<string>? diagnostic = null,
         Action<ObservedRobloxProcess>? startupUnavailable = null)
     {
@@ -1521,6 +1526,7 @@ public partial class MainWindow : Window
         var startup = new RobloxStartupTracker<ObservedRobloxProcess>();
         ObservedRobloxProcess? previousCandidate = null;
         var diagnosed = new HashSet<ObservedRobloxProcess>();
+        var unidentified = new HashSet<int>();
         while (stopwatch.Elapsed < timeout)
         {
             await Task.Delay(300, cancellationToken);
@@ -1529,8 +1535,10 @@ public partial class MainWindow : Window
             var candidates = new List<(Process Process, ObservedRobloxProcess Identity)>();
             foreach (var process in processes)
             {
-                if (TryObserveRobloxProcess(process, out var identity) &&
-                    !previousProcesses.Identities.Contains(identity) &&
+                var verified = TryObserveRobloxProcess(process, out var identity);
+                if (!verified && !previousProcesses.ProcessIds.Contains(process.Id) && unidentified.Add(process.Id))
+                    diagnostic?.Invoke($"Found Roblox PID {process.Id}, but Windows has not confirmed its identity. Retrying.");
+                if (verified && !previousProcesses.Identities.Contains(identity) &&
                     identity.StartTimeUtcTicks >= previousProcesses.CapturedAtUtc.Ticks)
                 {
                     candidates.Add((process, identity));
@@ -1550,13 +1558,20 @@ public partial class MainWindow : Window
                 var candidate = candidates[0];
                 if (previousCandidate is not null && candidate.Identity != previousCandidate)
                     diagnostic?.Invoke("Roblox's startup process changed; waiting for the replacement client to finish startup.");
+                if (candidate.Identity != previousCandidate)
+                    diagnostic?.Invoke($"Found Roblox PID {candidate.Identity.Pid}. Checking startup stability.");
                 previousCandidate = candidate.Identity;
+                reportStatus("Checking player");
                 // Keep the original launch deadline and baseline across an
                 // updater handoff. Never reuse the consumed launch ticket or
                 // count a short-lived updating player as a running account.
                 if (startup.Observe(candidate.Identity, stopwatch.Elapsed))
                     return candidate.Process;
-                candidate.Process.Dispose();
+                using (candidate.Process)
+                {
+                    if (sweep is not null)
+                        await sweep.ObserveAsync(candidate.Identity, GetStartupWindow(candidate.Process), stopwatch.Elapsed);
+                }
             }
             else
             {
@@ -1565,10 +1580,21 @@ public partial class MainWindow : Window
                 previousCandidate = null;
                 startup.Observe(null, stopwatch.Elapsed);
                 foreach (var candidate in candidates) candidate.Process.Dispose();
+                reportStatus(candidates.Count > 1 ? "Multiple players" : "Finding player");
+                if (sweep is not null) await sweep.ObserveAsync(null, 0, stopwatch.Elapsed);
             }
         }
 
         return null;
+    }
+
+    private static nint GetStartupWindow(Process process)
+    {
+        try { return process.MainWindowHandle; }
+        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return 0;
+        }
     }
 
     private static RobloxProcessSnapshot GetRobloxProcessSnapshot()

@@ -328,7 +328,7 @@
                                         <StackPanel Orientation="Horizontal" Margin="0,3,0,0">
                                             <TextBlock Text="{Binding Status}" FontSize="9" FontWeight="Bold" Foreground="{StaticResource FocusBrush}" />
                                             <TextBlock Text="  •  " FontSize="9" Foreground="{StaticResource MutedTextBrush}" />
-                                            <TextBlock Text="{Binding Detail}" FontSize="10" Foreground="{StaticResource MutedTextBrush}"
+                                            <TextBlock Text="{Binding Detail}" ToolTip="{Binding Detail}" FontSize="10" Foreground="{StaticResource MutedTextBrush}"
                                                        TextTrimming="CharacterEllipsis" Width="84" />
                                         </StackPanel>
                                     </StackPanel>

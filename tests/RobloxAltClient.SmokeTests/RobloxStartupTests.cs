@@ -21,6 +21,58 @@ public sealed class RobloxStartupTests
     }
 
     [TestMethod]
+    public async Task StableWindowOverlapsOneSweepWithoutShorteningStartup()
+    {
+        var calls = 0;
+        var tracker = new RobloxStartupTracker<int>();
+        await using var sweep = new RobloxStartupSweep<int>(_ =>
+        {
+            calls++;
+            return Task.FromResult(new UnlockResult(true, 1, []));
+        }, CancellationToken.None);
+
+        Assert.IsFalse(tracker.Observe(1, TimeSpan.Zero));
+        await sweep.ObserveAsync(1, 0, TimeSpan.Zero);
+        await sweep.ObserveAsync(1, 42, TimeSpan.FromSeconds(2));
+        await sweep.ObserveAsync(1, 43, TimeSpan.FromSeconds(4));
+        Assert.AreEqual(0, calls);
+        await sweep.ObserveAsync(1, 43, TimeSpan.FromSeconds(6));
+        Assert.AreEqual(1, calls);
+        Assert.IsFalse(tracker.Observe(1, TimeSpan.FromSeconds(6)));
+        await sweep.ObserveAsync(1, 43, TimeSpan.FromSeconds(8));
+        Assert.IsTrue(tracker.Observe(1, TimeSpan.FromSeconds(8)));
+        Assert.IsTrue((await sweep.FinishAsync()).Success);
+        Assert.AreEqual(1, calls);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task StartupHandoffDiscardsEarlierSweep(bool gap)
+    {
+        var calls = 0;
+        var canceled = false;
+        await using var sweep = new RobloxStartupSweep<int>(async token =>
+        {
+            if (++calls == 1)
+            {
+                using var registration = token.Register(() => canceled = true);
+                await Task.Delay(Timeout.Infinite, token);
+            }
+            return new UnlockResult(false, 0, []);
+        }, CancellationToken.None);
+
+        await sweep.ObserveAsync(1, 42, TimeSpan.Zero);
+        await sweep.ObserveAsync(1, 42, TimeSpan.FromSeconds(2));
+        await sweep.ObserveAsync(gap ? null : 2, 0, TimeSpan.FromSeconds(3));
+        Assert.IsTrue(canceled);
+        await sweep.ObserveAsync(2, 0, TimeSpan.FromSeconds(12));
+        Assert.AreEqual(1, calls);
+        Assert.IsFalse((await sweep.FinishAsync()).Success);
+        Assert.AreEqual(2, calls);
+    }
+
+    [TestMethod]
     public void UpdateHandoffDoesNotAcceptTheTemporaryClient()
     {
         var tracker = new RobloxStartupTracker<(int Pid, long Start)>();
