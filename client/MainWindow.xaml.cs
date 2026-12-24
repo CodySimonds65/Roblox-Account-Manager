@@ -41,7 +41,7 @@ public partial class MainWindow : Window
     private CoreWebView2Environment? _webEnvironment;
     private WebView2? _browser;
     private AccountProfile? _activeAccount;
-    private TaskCompletionSource<bool>? _externalLaunchRequest;
+    private TaskCompletionSource<RobloxProcessSnapshot?>? _externalLaunchRequest;
     private CancellationToken _externalLaunchCancellationToken;
     private Func<string, Task>? _externalLaunchPreparation;
     private CancellationTokenSource? _launchCancellation;
@@ -976,8 +976,9 @@ public partial class MainWindow : Window
             Log("Bloxstrap may apply its own allowlist or overrides; engine settings are best effort.");
         }
 
-        if (!await NavigateAndAutoLaunchAsync(gameUrl, cancellationToken,
-            engineSettingsTransaction.EnsureMatchesPlayerAsync))
+        var launchBaseline = await NavigateAndAutoLaunchAsync(gameUrl, cancellationToken,
+            engineSettingsTransaction.EnsureMatchesPlayerAsync);
+        if (launchBaseline is null)
         {
             Log($"{item.Label} did not produce a Roblox launch request.");
             return (false, "No launch request");
@@ -992,8 +993,8 @@ public partial class MainWindow : Window
                 token => ReleaseSingletonAsync($"{item.Label} startup", token, TimeSpan.FromSeconds(8)),
                 cancellationToken)
             : null;
-        using var newRobloxProcess = await WaitForAdditionalRobloxProcessAsync(
-            previousProcesses, processTimeout, cancellationToken, sweep,
+        using var newRobloxProcess = await WaitForLaunchedRobloxProcessAsync(
+            launchBaseline, processTimeout, cancellationToken, sweep,
             detail => item.Detail = detail, Log,
             startupUnavailable: identity =>
             {
@@ -1005,7 +1006,12 @@ public partial class MainWindow : Window
             });
         if (newRobloxProcess is null)
         {
-            Log($"No new Roblox client stayed available through startup for {item.Label} within {processTimeout.TotalSeconds:0} seconds. Roblox may still be updating; try Retry failed after its update finishes.");
+            if (launchBaseline.Tray is not null)
+            {
+                Log($"Could not verify a new player or a tray handoff for {item.Label}. Check for an open game before retrying. If Roblox is idle in the system tray, exit it from the tray and try again.");
+                return (false, "Check tray player");
+            }
+            Log($"No new Roblox client stayed available through startup for {item.Label} within {processTimeout.TotalSeconds:0} seconds. Check for an open game or a pending update before retrying.");
             return (false, "Startup timed out (Roblox may be updating)");
         }
         if (!TryObserveRobloxProcess(newRobloxProcess, out var launchedIdentity))
@@ -1421,7 +1427,7 @@ public partial class MainWindow : Window
         ? game.Url
         : CustomUrlBox.Text.Trim();
 
-    private async Task<bool> NavigateAndAutoLaunchAsync(string gameUrl, CancellationToken cancellationToken,
+    private async Task<RobloxProcessSnapshot?> NavigateAndAutoLaunchAsync(string gameUrl, CancellationToken cancellationToken,
         Func<string, Task>? prepareNativeClient = null)
     {
         var browser = _browser!;
@@ -1444,7 +1450,7 @@ public partial class MainWindow : Window
             if (completed != navigationFinished.Task || !await navigationFinished.Task)
             {
                 Log("The Roblox game page did not finish loading. You can still use its Play button manually.");
-                return false;
+                return null;
             }
         }
         finally
@@ -1452,7 +1458,7 @@ public partial class MainWindow : Window
             browser.CoreWebView2.NavigationCompleted -= NavigationCompleted;
         }
 
-        var pendingLaunch = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pendingLaunch = new TaskCompletionSource<RobloxProcessSnapshot?>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _externalLaunchCancellationToken = requestCancellation.Token;
         _externalLaunchPreparation = prepareNativeClient;
@@ -1486,24 +1492,24 @@ public partial class MainWindow : Window
             if (!clicked)
             {
                 Log("Roblox's Play button was not available. Confirm this account is signed in, then try again.");
-                return false;
+                return null;
             }
 
             var launchResult = await Task.WhenAny(pendingLaunch.Task, Task.Delay(TimeSpan.FromSeconds(12), cancellationToken));
             cancellationToken.ThrowIfCancellationRequested();
-            if (launchResult == pendingLaunch.Task && await pendingLaunch.Task)
+            if (launchResult == pendingLaunch.Task && await pendingLaunch.Task is { } baseline)
             {
                 Log($"Launch request sent for {_activeAccount!.Label}.");
-                return true;
+                return baseline;
             }
             if (browser.Source?.AbsolutePath.Contains("login", StringComparison.OrdinalIgnoreCase) == true)
             {
                 Log($"{_activeAccount!.Label} is not signed in. Complete Roblox login and try again.");
-                return false;
+                return null;
             }
 
             Log("Roblox did not produce a player launch request. Use the visible Play button as a fallback.");
-            return false;
+            return null;
         }
         finally
         {
@@ -1513,7 +1519,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private static async Task<Process?> WaitForAdditionalRobloxProcessAsync(
+    private static async Task<Process?> WaitForLaunchedRobloxProcessAsync(
         RobloxProcessSnapshot previousProcesses,
         TimeSpan timeout,
         CancellationToken cancellationToken,
@@ -1538,8 +1544,8 @@ public partial class MainWindow : Window
                 var verified = TryObserveRobloxProcess(process, out var identity);
                 if (!verified && !previousProcesses.ProcessIds.Contains(process.Id) && unidentified.Add(process.Id))
                     diagnostic?.Invoke($"Found Roblox PID {process.Id}, but Windows has not confirmed its identity. Retrying.");
-                if (verified && !previousProcesses.Identities.Contains(identity) &&
-                    identity.StartTimeUtcTicks >= previousProcesses.CapturedAtUtc.Ticks)
+                if (verified && previousProcesses.IsLaunchCandidate(identity,
+                        previousProcesses.Tray?.Player == identity ? GetStartupWindow(process) : 0))
                 {
                     candidates.Add((process, identity));
                 }
@@ -1559,7 +1565,9 @@ public partial class MainWindow : Window
                 if (previousCandidate is not null && candidate.Identity != previousCandidate)
                     diagnostic?.Invoke("Roblox's startup process changed; waiting for the replacement client to finish startup.");
                 if (candidate.Identity != previousCandidate)
-                    diagnostic?.Invoke($"Found Roblox PID {candidate.Identity.Pid}. Checking startup stability.");
+                    diagnostic?.Invoke(previousProcesses.Tray?.Player == candidate.Identity
+                        ? $"Roblox reopened tray PID {candidate.Identity.Pid}. Checking startup stability."
+                        : $"Found Roblox PID {candidate.Identity.Pid}. Checking startup stability.");
                 previousCandidate = candidate.Identity;
                 reportStatus("Checking player");
                 // Keep the original launch deadline and baseline across an
@@ -1597,20 +1605,34 @@ public partial class MainWindow : Window
         }
     }
 
-    private static RobloxProcessSnapshot GetRobloxProcessSnapshot()
+    private static RobloxProcessSnapshot GetRobloxProcessSnapshot(RunningAccountRegistry? accounts = null)
     {
         var capturedAtUtc = DateTime.UtcNow;
+        var windowless = new List<ObservedRobloxProcess>();
+        using var launcher = Process.GetCurrentProcess();
         var identities = new HashSet<ObservedRobloxProcess>();
         var processIds = new HashSet<int>();
         foreach (var process in Process.GetProcessesByName("RobloxPlayerBeta"))
         {
             try
             {
-                if (process.HasExited)
-                    continue;
-
+                // TryObserve handles a process exiting or losing access during enumeration.
                 processIds.Add(process.Id);
-                if (TryObserveRobloxProcess(process, out var identity)) identities.Add(identity);
+                if (!TryObserveRobloxProcess(process, out var identity)) continue;
+                identities.Add(identity);
+                if (accounts is not null && !accounts.IsProcessRegistered(identity.Pid))
+                {
+                    try
+                    {
+                        if (process.SessionId == launcher.SessionId &&
+                            process.MainWindowHandle == 0)
+                            windowless.Add(identity);
+                    }
+                    catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+                    {
+                        // A window query failure cannot establish that the player was idle.
+                    }
+                }
             }
             finally
             {
@@ -1618,7 +1640,10 @@ public partial class MainWindow : Window
             }
         }
 
-        return new RobloxProcessSnapshot(capturedAtUtc, identities, processIds);
+        var tray = accounts is null || identities.Count != processIds.Count ? null :
+            RobloxTrayHandoff.Capture(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Roblox", "logs"), capturedAtUtc, windowless);
+        return new RobloxProcessSnapshot(capturedAtUtc, identities, processIds, tray);
     }
 
     private static bool TryObserveRobloxProcess(Process process, out ObservedRobloxProcess identity)
@@ -1652,12 +1677,17 @@ public partial class MainWindow : Window
         }
     }
 
-    private readonly record struct ObservedRobloxProcess(int Pid, long StartTimeUtcTicks, string ExecutablePath);
-
-    private sealed record RobloxProcessSnapshot(
+    internal sealed record RobloxProcessSnapshot(
         DateTime CapturedAtUtc,
         HashSet<ObservedRobloxProcess> Identities,
-        HashSet<int> ProcessIds);
+        HashSet<int> ProcessIds,
+        RobloxTrayHandoff? Tray)
+    {
+        internal bool IsLaunchCandidate(ObservedRobloxProcess current, nint window) =>
+            Identities.Contains(current)
+                ? Tray?.Matches(current, window) == true
+                : current.StartTimeUtcTicks >= CapturedAtUtc.Ticks;
+    }
 
     private static async Task<bool> WaitForRobloxStartupReadyAsync(Process process, CancellationToken cancellationToken)
     {
@@ -1723,18 +1753,22 @@ public partial class MainWindow : Window
         try
         {
             var launchRequestUri = args.Uri;
+            // Snapshot immediately before dispatch, after navigation and build selection.
+            // A tray player can reopen before Process.Start returns.
+            RobloxProcessSnapshot? baseline = null;
             await _robloxLauncherService.StartAsync(launchRequestUri, _settings.PreferredLauncher, Log,
-                _externalLaunchCancellationToken, _externalLaunchPreparation);
-            pendingLaunch.TrySetResult(true);
+                _externalLaunchCancellationToken, _externalLaunchPreparation,
+                beforeStart: () => baseline = GetRobloxProcessSnapshot(((App)Application.Current).PluginRuntime.Accounts));
+            pendingLaunch.TrySetResult(baseline);
         }
         catch (OperationCanceledException)
         {
-            pendingLaunch.TrySetResult(false);
+            pendingLaunch.TrySetResult(null);
         }
         catch (Exception exception)
         {
             Log($"Windows could not start Roblox: {exception.Message}");
-            pendingLaunch.TrySetResult(false);
+            pendingLaunch.TrySetResult(null);
         }
     }
 

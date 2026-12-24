@@ -91,7 +91,8 @@ public static partial class RobloxLogAutopsy
     // next account's log is always further away than this.
     internal static readonly TimeSpan MaximumLogCreationDelay = TimeSpan.FromSeconds(6);
 
-    private static SessionLog? FindSessionLog(string logsDirectory, DateTime? processStartUtc, DateTime nowUtc)
+    internal static SessionLog? FindSessionLog(string logsDirectory, DateTime? processStartUtc, DateTime nowUtc,
+        bool requireUnique = false)
     {
         SessionLog? best = null;
         var bestDelta = TimeSpan.MaxValue;
@@ -118,6 +119,7 @@ public static partial class RobloxLogAutopsy
                 (startUtc <= processStartUtc.Value - TimeSpan.FromSeconds(1) ||
                  startUtc - processStartUtc.Value > MaximumLogCreationDelay))
                 continue;
+            if (requireUnique && best is not null) return null;
             var delta = processStartUtc is not null
                 ? (startUtc - processStartUtc.Value).Duration()
                 : (nowUtc - startUtc).Duration();
@@ -213,7 +215,7 @@ public static partial class RobloxLogAutopsy
         return lines;
     }
 
-    private sealed record SessionLog(string Path, DateTime StartUtc);
+    internal sealed record SessionLog(string Path, DateTime StartUtc);
 
     [GeneratedRegex(@"^(?<version>[0-9]+(?:\.[0-9]+)*)_(?<time>\d{8}T\d{6})Z_Player_[0-9A-Fa-f]+_last\.log$")]
     private static partial Regex LogNameRegex();
